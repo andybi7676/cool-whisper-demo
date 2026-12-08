@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """Benchmark faster-whisper transcription speed and GPU cost on the local card.
 
-Unlike the device-wide figures printed by gradio/test_live.py, this reports VRAM
-attributable to *this process*, so results are comparable across machines whose
-GPUs carry different amounts of unrelated load (desktop session, browser, other
-model servers).
+Reports per-process VRAM when the driver can attribute it. The fallback subtracts
+device usage measured before the benchmark allocates CUDA memory, assuming other
+GPU memory usage stays stable.
 
     uv run benchmark.py --audio gradio/.local/test.wav
     uv run benchmark.py --audio gradio/.local/test.wav --all-compute-types
     uv run benchmark.py --audio gradio/.local/test.wav --compute-type int8_float16
 
-Add --json to emit machine-readable records instead of a report.
+Add --json to emit one JSON record per line.
 """
 import argparse
 import json
@@ -56,10 +55,9 @@ def process_vram(handle, pid):
         return None
     for proc in procs:
         if proc.pid == pid:
-            # usedGpuMemory is None when the driver cannot attribute per-process
-            # memory (notably Windows WDDM, and inside some containers).
-            return proc.usedGpuMemory
-    return 0
+            return proc.usedGpuMemory or None
+    # The CUDA context is already initialized. Drivers can omit a running PID.
+    return None
 
 
 def device_vram(handle):
@@ -75,6 +73,7 @@ def sample_gpu(handle, pid):
 
     def collect():
         power_available = True
+        utilization_available = True
         try:
             while True:
                 final = stop.is_set()
@@ -84,9 +83,15 @@ def sample_gpu(handle, pid):
                         power = pynvml.nvmlDeviceGetPowerUsage(handle) / 1000
                     except pynvml.NVMLError:
                         power_available = False
+                utilization = None
+                if utilization_available:
+                    try:
+                        utilization = pynvml.nvmlDeviceGetUtilizationRates(handle).gpu
+                    except pynvml.NVMLError:
+                        utilization_available = False
                 samples.append({
                     "t": time.perf_counter(),
-                    "util": pynvml.nvmlDeviceGetUtilizationRates(handle).gpu,
+                    "util": utilization,
                     "proc_mem": process_vram(handle, pid),
                     "dev_mem": device_vram(handle),
                     "power": power,
@@ -129,7 +134,8 @@ def energy_joules(samples):
 def resolve_compute_types(requested, sweep):
     supported = ctranslate2.get_supported_compute_types("cuda")
     if sweep:
-        return [c for c in COMPUTE_TYPE_PREFERENCE if c in supported], supported
+        preferred = [c for c in COMPUTE_TYPE_PREFERENCE if c in supported]
+        return preferred + sorted(supported.difference(preferred)), supported
     if requested != "auto":
         if requested not in supported:
             sys.exit(
@@ -143,7 +149,7 @@ def resolve_compute_types(requested, sweep):
     sys.exit("error: no known compute type is supported on this GPU.")
 
 
-def benchmark(args, compute_type, handle, pid, seen_types):
+def benchmark(args, compute_type, handle, pid, seen_types, device_baseline):
     # Baseline is everything already on the card (desktop, other apps) plus this
     # process's CUDA context, measured before the model is allocated.
     torch.zeros(1, device=f"cuda:{args.device_index}")
@@ -212,38 +218,54 @@ def benchmark(args, compute_type, handle, pid, seen_types):
     }
 
     # VRAM, split so the model's own footprint is separable from everything else.
-    if loaded_proc is not None and base_proc is not None:
-        peak_proc = max((s["proc_mem"] for s in samples if s["proc_mem"] is not None), default=loaded_proc)
+    peak_proc = max((s["proc_mem"] for s in samples if s["proc_mem"] is not None), default=None)
+    if base_proc is not None and loaded_proc is not None and peak_proc is not None:
+        peak_proc = max(loaded_proc, peak_proc)
         record.update({
             "vram_attribution": "per-process",
             "vram_proc_before_model_mib": round(base_proc / MIB),
             "vram_proc_model_mib": round((loaded_proc - base_proc) / MIB),
+            "vram_proc_at_start_mib": round(loaded_proc / MIB),
             "vram_proc_peak_mib": round(peak_proc / MIB),
             "vram_proc_transcribe_delta_mib": round((peak_proc - loaded_proc) / MIB),
         })
     else:
-        record["vram_attribution"] = "device-wide only (driver did not attribute per-process memory)"
+        record.update({
+            "vram_attribution": "device-wide only (driver did not attribute per-process memory)",
+            "vram_proc_before_model_mib": None,
+            "vram_proc_model_mib": None,
+            "vram_proc_at_start_mib": None,
+            "vram_proc_peak_mib": None,
+            "vram_proc_transcribe_delta_mib": None,
+        })
 
-    peak_dev = max((s["dev_mem"] for s in samples), default=loaded_dev)
-    # base_dev was read after this process built its CUDA context, so subtract
-    # that back out to leave only what other processes hold.
-    other_dev = base_dev - (base_proc or 0)
+    peak_dev = max(loaded_dev, max((s["dev_mem"] for s in samples), default=loaded_dev))
+    estimated_start = loaded_dev - device_baseline
+    estimated_peak = peak_dev - device_baseline
     record.update({
-        "vram_device_other_mib": round(other_dev / MIB),
+        "vram_device_other_mib": round((base_dev - base_proc) / MIB) if base_proc is not None else None,
+        "vram_device_before_cuda_allocation_mib": round(device_baseline / MIB),
+        "vram_device_before_model_mib": round(base_dev / MIB),
         "vram_device_at_start_mib": round(loaded_dev / MIB),
         "vram_device_peak_mib": round(peak_dev / MIB),
+        "vram_device_transcribe_delta_mib": round((peak_dev - loaded_dev) / MIB),
         "vram_device_total_mib": round(pynvml.nvmlDeviceGetMemoryInfo(handle).total / MIB),
+        "vram_estimated_process_at_start_mib": round(estimated_start / MIB) if estimated_start >= 0 else None,
+        "vram_estimated_process_peak_mib": (
+            round(estimated_peak / MIB) if len(samples) >= 2 and estimated_peak >= 0 else None
+        ),
     })
 
     if len(samples) >= 2:
         # Drop sample 0: it is taken before transcription has done any work.
-        util = [s["util"] for s in samples[1:]]
+        util = [s["util"] for s in samples[1:] if s["util"] is not None]
         power = [s["power"] for s in samples[1:] if s["power"] is not None]
-        record.update({
-            "gpu_util_avg_pct": round(fmean(util), 1),
-            "gpu_util_peak_pct": max(util),
-            "telemetry_samples": len(util),
-        })
+        record["telemetry_samples"] = len(samples) - 1
+        if util:
+            record.update({
+                "gpu_util_avg_pct": round(fmean(util), 1),
+                "gpu_util_peak_pct": max(util),
+            })
         if power:
             joules = energy_joules(samples)
             record.update({
@@ -265,37 +287,46 @@ def report(records, supported):
     vad_note = f" ({first['vad_speech_s']} s after VAD)" if first["vad_filter"] else " (VAD disabled)"
     print(f"                 {first['audio_duration_s']} s{vad_note}")
     print(f"Supported types: {', '.join(sorted(supported))}")
-    print(f"Other VRAM on card (not this process): {first['vram_device_other_mib']} MiB")
+    if first["vram_device_other_mib"] is not None:
+        print(f"Other VRAM on card: {first['vram_device_other_mib']} MiB")
     print()
 
-    per_proc = first.get("vram_attribution") == "per-process"
-    header = f"{'compute type':>16} {'beam':>5} {'time':>8} {'RTF':>7} {'speed':>7}"
-    header += f" {'VRAM model':>11} {'VRAM peak':>10}" if per_proc else f" {'dev VRAM pk':>11}"
+    per_proc = [r for r in records if r["vram_attribution"] == "per-process"]
+    header = (f"{'compute type':>16} {'beam':>5} {'time':>8} {'RTF':>7} {'speed':>7}"
+              f" {'proc VRAM start':>15} {'proc VRAM peak':>14} {'source':>8}")
     header += f" {'util':>6} {'power':>7} {'energy':>8}"
     print(header)
     print("-" * len(header))
     for r in records:
         row = (f"{r['compute_type']:>16} {r['beam_size']:>5} {r['transcribe_s']:>7.2f}s "
                f"{r['rtf']:>7.4f} {r['speedup_x']:>6.1f}x")
-        if per_proc:
-            row += f" {r['vram_proc_model_mib']:>7} MiB {r['vram_proc_peak_mib']:>6} MiB"
+        util, power, energy = (r.get(key) for key in ("gpu_util_avg_pct", "power_avg_w", "energy_j"))
+        util_text = f"{util:.1f}%" if util is not None else "n/a"
+        power_text = f"{power:.1f}W" if power is not None else "n/a"
+        energy_text = f"{energy:.1f}J" if energy is not None else "n/a"
+        if r["vram_attribution"] == "per-process":
+            start_vram, peak_vram = r["vram_proc_at_start_mib"], r["vram_proc_peak_mib"]
+            source = "NVML"
         else:
-            row += f" {r['vram_device_peak_mib']:>7} MiB"
-        row += (f" {r.get('gpu_util_avg_pct', 0):>5.1f}% {r.get('power_avg_w', 0):>6.1f}W"
-                f" {r.get('energy_j', 0):>7.1f}J")
+            start_vram, peak_vram = r["vram_estimated_process_at_start_mib"], r["vram_estimated_process_peak_mib"]
+            source = "estimate"
+        start_text = f"{start_vram} MiB" if start_vram is not None else "n/a"
+        peak_text = f"{peak_vram} MiB" if peak_vram is not None else "n/a"
+        row += (f" {start_text:>15} {peak_text:>14} {source:>8}"
+                f" {util_text:>6} {power_text:>7} {energy_text:>8}")
         print(row)
 
     print()
     if per_proc:
         print("VRAM attributed to this process only (NVML per-PID):")
-        for r in records:
+        for r in per_proc:
             print(f"  {r['compute_type']:>16}: CUDA context {r['vram_proc_before_model_mib']} MiB"
                   f" + model {r['vram_proc_model_mib']} MiB"
                   f" + transcribe {r['vram_proc_transcribe_delta_mib']} MiB"
                   f" = {r['vram_proc_peak_mib']} MiB peak")
-    else:
-        print(f"note: {first['vram_attribution']}")
-        print("      Device-wide numbers include other processes on this GPU.")
+    if len(per_proc) < len(records):
+        print("Estimated process VRAM subtracts the device usage before the first CUDA allocation.")
+        print("The estimate assumes other GPU memory usage stays stable.")
     print()
     print("Model load time: " + ", ".join(f"{r['compute_type']} {r['model_load_s']}s" for r in records))
     print("Latency to first segment: "
@@ -323,7 +354,7 @@ def main():
     p.add_argument("--no-vad", action="store_true", help="disable the VAD filter")
     p.add_argument("--no-warmup", action="store_true",
                    help="skip the warmup pass (includes one-off CUDA setup in the timing)")
-    p.add_argument("--json", action="store_true", help="emit JSON records instead of a report")
+    p.add_argument("--json", action="store_true", help="emit one JSON record per line")
     args = p.parse_args()
 
     if not os.path.isfile(args.audio):
@@ -331,15 +362,16 @@ def main():
     if not torch.cuda.is_available():
         sys.exit("error: no CUDA device available.")
 
-    compute_types, supported = resolve_compute_types(args.compute_type, args.all_compute_types)
     pid = os.getpid()
     records = []
     seen_types = set()
     with nvml(args.device_index) as handle:
+        device_baseline = device_vram(handle)
+        compute_types, supported = resolve_compute_types(args.compute_type, args.all_compute_types)
         for compute_type in compute_types:
             if not args.json:
                 print(f"running {compute_type} ...", file=sys.stderr)
-            record = benchmark(args, compute_type, handle, pid, seen_types)
+            record = benchmark(args, compute_type, handle, pid, seen_types, device_baseline)
             if record is None:
                 if not args.json:
                     print(f"  skipped: resolves to an already-measured type", file=sys.stderr)
