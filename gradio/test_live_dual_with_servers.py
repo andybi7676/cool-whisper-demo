@@ -30,7 +30,8 @@ assert torch.cuda.is_available(), "Please change your runtime type to GPU to ena
 def process_audio_to_cool_whisper(audio_fpath, server_ip=ENV["COOL_WHISPER_SERVER_IP"]):
     # print(audio)
     # print(type(audio))
-    audio_fpath = f"{WORKDIR}/gradio/.local/test.wav"
+    if ENV["AUDIO_USE_TESTING"] == "true":
+        audio_fpath = f"{WORKDIR}/gradio/.local/test.wav"
     audio_info = sf.info(audio_fpath)
     print(audio_info) # for debug
 
@@ -50,7 +51,8 @@ def process_audio_to_cool_whisper(audio_fpath, server_ip=ENV["COOL_WHISPER_SERVE
     
 def process_audio_to_whisper_large(audio_fpath, server_ip=ENV["WHISPER_LARGE_SERVER_IP"]):
 
-    audio_fpath = f"{WORKDIR}/gradio/.local/test.wav"
+    if ENV["AUDIO_USE_TESTING"] == "true":
+        audio_fpath = f"{WORKDIR}/gradio/.local/test.wav"
     audio_info = sf.info(audio_fpath)
     print(audio_info) # for debug
 
@@ -84,4 +86,4 @@ with gr.Blocks() as demo:
     submit_btn.click(fn=process_audio_to_whisper_large, inputs=audio_input, outputs=text2)
 
 # Launching the interface
-demo.launch()
+demo.launch(share=True)

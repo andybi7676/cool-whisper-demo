@@ -1,0 +1,33 @@
+[project]
+name = "cool-whisper-demo"
+version = "0.1.0"
+requires-python = ">=3.11,<3.15"
+dependencies = [
+    "fastapi",
+    "faster-whisper",
+    "gradio>=6,<7",
+    "librosa",
+    "numpy",
+    "nvidia-ml-py",
+    "python-dotenv",
+    "python-multipart",
+    "requests",
+    "soundfile",
+    "starlette",
+    "torch>=2.11",
+    "torchaudio>=2.11",
+    "transformers>=5,<6",
+    "uvicorn",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu126", marker = "(sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')" }
+torchaudio = { index = "pytorch-cu126", marker = "(sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')" }
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
