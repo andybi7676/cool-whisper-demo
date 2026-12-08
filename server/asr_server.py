@@ -20,7 +20,16 @@ args = argparser.parse_args()
 model_card = args.model_card
 device = "cuda" if torch.cuda.is_available() else "cpu"
 compute_type = "float16" if device == "cuda" else "float32"
-model = WhisperModel(model_card, device=device, compute_type=compute_type)
+try:
+    model = WhisperModel(model_card, device=device, compute_type=compute_type)
+except Exception as e:
+    if compute_type == 'float16':
+        print("Retrying with float32")
+        compute_type = 'float32'
+        model = WhisperModel(model_card, device=device, compute_type=compute_type)
+    else:
+        raise e
+    
 
 logger = logging.getLogger(__name__)
 # logger.setLevel(logging.INFO)
